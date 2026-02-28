@@ -1,0 +1,565 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Trader Run</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      background: #0a0a0f;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      font-family: 'Courier New', monospace;
+    }
+
+    #gameCanvas {
+      display: block;
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
+      border: 2px solid #e94560;
+      box-shadow: 0 0 32px #e9456044, 0 0 64px #e9456022;
+      cursor: crosshair;
+    }
+
+    #label {
+      margin-top: 10px;
+      font-size: 0.75rem;
+      color: #444;
+      letter-spacing: 2px;
+      text-transform: uppercase;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="gameCanvas" width="900" height="500"></canvas>
+  <div id="label">arrows: move/jump &nbsp;|&nbsp; click: shoot &nbsp;|&nbsp; r: restart</div>
+
+<script>
+'use strict';
+
+// ─── 1. CANVAS / CTX ────────────────────────────────────────────────────────
+const canvas = document.getElementById('gameCanvas');
+const ctx    = canvas.getContext('2d');
+
+// ─── 2. CONSTANTS ────────────────────────────────────────────────────────────
+const W = 900, H = 500;
+
+// Colour palette (matches tictactoe.html dark theme)
+const C = {
+  bg:         '#0a0a0f',
+  grid:       '#111122',
+  gridLine:   '#1a1a3a',
+  red:        '#e94560',
+  teal:       '#a8dadc',
+  gold:       '#f4d03f',
+  green:      '#2ecc71',
+  darkGreen:  '#1a7a44',
+  candleRed:  '#e94560',
+  candleGreen:'#2ecc71',
+  wickColor:  '#888',
+  bull:       '#c0392b',
+  bullHorn:   '#f0f0f0',
+  monster:    '#8e44ad',
+  playerSuit: '#1a237e',
+  playerSkin: '#f5cba7',
+  playerHat:  '#111',
+  bearFur:    '#8d6e63',
+  bearSnout:  '#bcaaa4',
+  bullet:     '#f4d03f',
+  heart:      '#e94560',
+  hudText:    '#a8dadc',
+  white:      '#ffffff',
+};
+
+// Physics
+const GRAVITY     = 0.45;
+const JUMP_FORCE  = -11;
+const WALK_SPEED  = 3.5;
+const SCROLL_SPEED = 2;
+
+// Terrain
+const CANDLE_W    = 28;
+const CANDLE_GAP  = 6;
+const CANDLE_STEP = CANDLE_W + CANDLE_GAP;
+const TERRAIN_MIN = 200;   // bodyTop upper limit (candles can't go above this y)
+const TERRAIN_MAX = 380;   // bodyTop lower limit
+
+// Spawn
+const SPAWN_INTERVAL_START = 180;
+const SPAWN_INTERVAL_MIN   = 60;
+
+// Player
+const PLAYER_X    = 200;   // fixed screen X
+const INV_FRAMES  = 90;
+
+// Projectile
+const BULLET_SPEED    = 8;
+const BULLET_LIFETIME = 80;
+
+// ─── 3. STATE VARIABLES ──────────────────────────────────────────────────────
+let gameState;       // 'START' | 'PLAYING' | 'DEAD' | 'GAMEOVER'
+let score, hiScore, lives, wave;
+let frameCount, deadTimer;
+let spawnTimer, spawnInterval;
+let tickerOffset;    // scrolling ticker at bottom
+
+// Input
+const keys = { left: false, right: false, up: false };
+let mouseX = 0, mouseY = 0, mouseClicked = false;
+
+// Game object arrays
+let terrain = [];
+let player, bear;
+let enemies   = [];
+let bullets   = [];
+let particles = [];
+
+// ─── 4. INPUT LISTENERS ──────────────────────────────────────────────────────
+window.addEventListener('keydown', e => {
+  if (e.key === 'ArrowLeft')  { keys.left  = true; e.preventDefault(); }
+  if (e.key === 'ArrowRight') { keys.right = true; e.preventDefault(); }
+  if (e.key === 'ArrowUp')    { keys.up    = true; e.preventDefault(); }
+  if ((e.key === 'r' || e.key === 'R') && (gameState === 'GAMEOVER')) startGame();
+});
+window.addEventListener('keyup', e => {
+  if (e.key === 'ArrowLeft')  keys.left  = false;
+  if (e.key === 'ArrowRight') keys.right = false;
+  if (e.key === 'ArrowUp')    keys.up    = false;
+});
+canvas.addEventListener('mousemove', e => {
+  const r = canvas.getBoundingClientRect();
+  mouseX = e.clientX - r.left;
+  mouseY = e.clientY - r.top;
+});
+canvas.addEventListener('mousedown', e => {
+  if (e.button === 0) mouseClicked = true;
+  if (gameState === 'START')   { startGame(); mouseClicked = false; }
+  if (gameState === 'GAMEOVER'){ startGame(); mouseClicked = false; }
+});
+
+// ─── 5. UTILITIES ────────────────────────────────────────────────────────────
+function px(color, x, y, w, h) {
+  ctx.fillStyle = color;
+  ctx.fillRect(Math.round(x), Math.round(y), w, h);
+}
+
+function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+function lerp(a, b, t) { return a + (b - a) * t; }
+
+function AABB(a, b) {
+  return a.x < b.x + b.w && a.x + a.w > b.x &&
+         a.y < b.y + b.h && a.y + a.h > b.y;
+}
+
+function randInt(lo, hi) { return Math.floor(Math.random() * (hi - lo + 1)) + lo; }
+
+// ─── 6. TERRAIN ──────────────────────────────────────────────────────────────
+let terrainPrice = 290;   // tracks running "price" for mean-reversion walk
+
+function generateNextCandle(x) {
+  // Mean-reversion random walk
+  const mid   = (TERRAIN_MIN + TERRAIN_MAX) / 2;   // 290
+  const pull  = (mid - terrainPrice) * 0.12;        // bias back to centre
+  const delta = pull + (Math.random() - 0.5) * 60;
+  terrainPrice = clamp(terrainPrice + delta, TERRAIN_MIN, TERRAIN_MAX);
+
+  const bodyH   = randInt(20, 60);
+  const bodyTop = Math.round(terrainPrice);
+  const isGreen = Math.random() > 0.45;
+
+  const wickAbove = randInt(4, 16);
+  const wickBelow = randInt(4, 16);
+
+  return {
+    x,
+    bodyTop,
+    bodyH,
+    bodyBot: bodyTop + bodyH,
+    wickTop: bodyTop - wickAbove,
+    wickBot: bodyTop + bodyH + wickBelow,
+    isGreen,
+  };
+}
+
+function initTerrain() {
+  terrain = [];
+  terrainPrice = 290;
+  let x = 0;
+  while (x < W + CANDLE_STEP) {
+    terrain.push(generateNextCandle(x));
+    x += CANDLE_STEP;
+  }
+}
+
+function updateTerrain() {
+  // Scroll all candles left
+  for (const c of terrain) c.x -= SCROLL_SPEED;
+
+  // Remove candles that have scrolled off left edge
+  while (terrain.length && terrain[0].x + CANDLE_W < 0) terrain.shift();
+
+  // Append new candles on the right
+  const last = terrain[terrain.length - 1];
+  if (last.x + CANDLE_STEP < W + CANDLE_STEP) {
+    terrain.push(generateNextCandle(last.x + CANDLE_STEP));
+  }
+}
+
+function getFloorAt(worldX) {
+  // Returns the Y of the top of the candle body under worldX.
+  // Falls back to canvas bottom if no candle found.
+  for (const c of terrain) {
+    if (worldX >= c.x && worldX < c.x + CANDLE_W) return c.bodyTop;
+  }
+  return H;
+}
+
+function drawTerrain() {
+  for (const c of terrain) {
+    // Shadow strip
+    px('#00000044', c.x + 3, c.bodyTop + 3, CANDLE_W, c.bodyH);
+
+    // Wick
+    const wickX = Math.round(c.x + CANDLE_W / 2) - 1;
+    px(C.wickColor, wickX, c.wickTop, 2, c.wickBot - c.wickTop);
+
+    // Body
+    const col = c.isGreen ? C.candleGreen : C.candleRed;
+    px(col, c.x, c.bodyTop, CANDLE_W, c.bodyH);
+
+    // Highlight stripe
+    const lite = c.isGreen ? '#55ee99' : '#ff7799';
+    px(lite, c.x + 2, c.bodyTop + 2, 4, Math.min(c.bodyH - 4, 6));
+
+    // Below-candle fill (so terrain looks solid, not floating)
+    px('#0d0d1a', c.x, c.bodyBot, CANDLE_W, H - c.bodyBot);
+  }
+}
+
+// ─── 7. BACKGROUND ───────────────────────────────────────────────────────────
+function drawBackground() {
+  // Base
+  px(C.bg, 0, 0, W, H);
+
+  // Horizontal grid lines
+  ctx.strokeStyle = C.gridLine;
+  ctx.lineWidth = 1;
+  for (let y = 40; y < H - 30; y += 40) {
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(W, y);
+    ctx.stroke();
+  }
+
+  // Vertical grid lines (scroll with terrain offset)
+  const scrollOffset = terrain.length ? (terrain[0].x % 80 + 80) % 80 : 0;
+  for (let x = scrollOffset - 80; x < W; x += 80) {
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, H);
+    ctx.stroke();
+  }
+
+  // Price labels (right side)
+  ctx.fillStyle = '#334';
+  ctx.font = '10px Courier New';
+  ctx.textAlign = 'right';
+  for (let y = 40; y < H - 30; y += 40) {
+    const label = (500 - y * 0.6).toFixed(0);
+    ctx.fillText(label, W - 4, y + 4);
+  }
+  ctx.textAlign = 'left';
+}
+
+// Scrolling ticker text at bottom
+const TICKER_TEXT =
+  '  BTC +2.3%   ETH -1.1%   SPX +0.8%   TSLA -3.2%   GOLD +0.4%   ' +
+  'OIL -0.7%   AAPL +1.5%   NVDA +5.1%   DXY -0.3%   VIX +12.0%   ';
+
+function drawTicker() {
+  if (typeof tickerOffset === 'undefined') tickerOffset = 0;
+
+  ctx.font = 'bold 11px Courier New';
+  ctx.fillStyle = '#1a1a2e';
+  ctx.fillRect(0, H - 22, W, 22);
+
+  ctx.fillStyle = '#e94560';
+  ctx.fillRect(0, H - 23, W, 1);
+
+  const fullText = TICKER_TEXT + TICKER_TEXT;
+  const measured = ctx.measureText(TICKER_TEXT).width;
+  ctx.fillStyle = '#a8dadc';
+  ctx.fillText(fullText, tickerOffset, H - 7);
+
+  tickerOffset -= 1;
+  if (tickerOffset < -measured) tickerOffset = 0;
+}
+
+// ─── 8. PLAYER ───────────────────────────────────────────────────────────────
+function createPlayer() {
+  return {
+    x: PLAYER_X, y: TERRAIN_MIN,
+    vx: 0, vy: 0,
+    w: 16, h: 38,        // hitbox (hat not included)
+    onGround: false,
+    facing: 1,           // 1 = right, -1 = left
+    invincibleTimer: 0,
+    frame: 0,            // walk-cycle counter
+  };
+}
+
+function updatePlayer() {
+  const p = player;
+
+  // Horizontal input
+  p.vx = 0;
+  if (keys.left)  { p.vx = -WALK_SPEED; p.facing = -1; }
+  if (keys.right) { p.vx =  WALK_SPEED; p.facing =  1; }
+  if (keys.left || keys.right) p.frame++;
+
+  // Jump
+  if (keys.up && p.onGround) {
+    p.vy = JUMP_FORCE;
+    p.onGround = false;
+  }
+
+  // Gravity (cap fall speed)
+  p.vy = Math.min(p.vy + GRAVITY, 18);
+
+  // Integrate
+  p.x += p.vx;
+  p.y += p.vy;
+
+  // Screen clamp X
+  p.x = clamp(p.x, 30, W - 30);
+
+  // Terrain collision — check under both feet edges
+  const floorL = getFloorAt(p.x - 7);
+  const floorR = getFloorAt(p.x + 7);
+  const floor  = Math.min(floorL, floorR);
+
+  if (p.vy >= 0 && p.y >= floor) {
+    p.y = floor;
+    p.vy = 0;
+    p.onGround = true;
+  } else {
+    p.onGround = false;
+  }
+
+  // Invincibility countdown
+  if (p.invincibleTimer > 0) p.invincibleTimer--;
+
+  // Fell off screen — respawn (becomes death trigger in full game)
+  if (p.y > H + 60) {
+    p.x = PLAYER_X;
+    p.y = TERRAIN_MIN;
+    p.vy = 0;
+  }
+}
+
+function drawPlayer(p) {
+  // Blink every 4 frames while invincible
+  if (p.invincibleTimer > 0 && Math.floor(p.invincibleTimer / 4) % 2 === 1) return;
+
+  // Walk animation: shoes bob alternately when moving on ground
+  const walking  = (keys.left || keys.right) && p.onGround;
+  const walkPhase = walking ? Math.floor(p.frame / 5) % 2 : 0;
+  const lShoeY   = walkPhase ? -3 : 0;   // left shoe lifts
+  const rShoeY   = walkPhase ?  0 : -3;  // right shoe lifts (opposite)
+
+  ctx.save();
+  ctx.translate(Math.round(p.x), Math.round(p.y));
+  if (p.facing === -1) ctx.scale(-1, 1);
+
+  // Shoes
+  px(C.playerHat, -8, -4 + lShoeY, 9, 4);
+  px(C.playerHat,  1, -4 + rShoeY, 9, 4);
+
+  // Trouser legs
+  px('#243080', -6, -14, 5, 10 + lShoeY);
+  px('#243080',  1, -14, 5, 10 + rShoeY);
+
+  // Suit jacket
+  px(C.playerSuit, -7, -28, 14, 14);
+
+  // White shirt strip (down centre)
+  px('#dde', -1, -27, 3, 13);
+
+  // Tie
+  px(C.red, 0, -26, 2, 10);
+
+  // Lapels
+  px('#dde', -7, -28, 3, 5);
+  px('#dde',  4, -28, 3, 5);
+
+  // Left arm + hand
+  px(C.playerSuit, -11, -27, 5, 11);
+  px(C.playerSkin, -11, -17,  5,  4);
+
+  // Right arm + hand
+  px(C.playerSuit,  7, -27, 5, 11);
+  px(C.playerSkin,  7, -17,  5,  4);
+
+  // Head
+  px(C.playerSkin, -6, -38, 12, 10);
+
+  // Ear (always on the back-left of a right-facing face)
+  px(C.playerSkin, -7, -36, 3, 5);
+
+  // Eyes
+  px('#111', 1, -36, 2, 2);
+  px('#111', 5, -36, 2, 2);
+
+  // Mouth
+  px('#b07050', 1, -30, 4, 1);
+
+  // Hat brim
+  px(C.playerHat, -9, -39, 18, 3);
+
+  // Hat crown
+  px(C.playerHat, -5, -49, 10, 10);
+
+  // Hat band (red stripe)
+  px(C.red, -5, -41, 10, 2);
+
+  ctx.restore();
+}
+
+// ─── 9. BEAR ─────────────────────────────────────────────────────────────────
+function createBear() {
+  return {
+    x: PLAYER_X - 42,
+    y: TERRAIN_MIN,
+    vy: 0,
+    onGround: false,
+    wobble: 0,
+    w: 20, h: 34,
+  };
+}
+
+function updateBear() {
+  const b = bear;
+
+  // Advance wobble timer
+  b.wobble += 0.07;
+
+  // Smoothly follow player horizontally
+  const targetX = player.x - 42;
+  b.x += (targetX - b.x) * 0.09;
+  b.x = clamp(b.x, 10, W - 10);
+
+  // Gravity (cap fall speed)
+  b.vy = Math.min(b.vy + GRAVITY, 18);
+  b.y += b.vy;
+
+  // Terrain collision
+  const floorL = getFloorAt(b.x - 8);
+  const floorR = getFloorAt(b.x + 8);
+  const floor  = Math.min(floorL, floorR);
+
+  if (b.vy >= 0 && b.y >= floor) {
+    b.y = floor;
+    b.vy = 0;
+    b.onGround = true;
+  } else {
+    b.onGround = false;
+  }
+
+  // Don't let bear fall off alone — snap to player's y
+  if (b.y > H + 20) {
+    b.y = player.y;
+    b.vy = 0;
+  }
+}
+
+function drawBear(b) {
+  // Gentle sine float only when on ground
+  const floatY = b.onGround ? Math.sin(b.wobble) * 2 : 0;
+
+  ctx.save();
+  ctx.translate(Math.round(b.x), Math.round(b.y + floatY));
+
+  // Body
+  px(C.bearFur, -9, -22, 18, 18);
+
+  // Tummy (lighter patch)
+  px('#a88060', -6, -20, 12, 13);
+
+  // Paws / feet
+  px(C.bearFur, -10, -5, 9, 5);
+  px(C.bearFur,   2, -5, 9, 5);
+
+  // Head (arc)
+  ctx.fillStyle = C.bearFur;
+  ctx.beginPath();
+  ctx.arc(0, -28, 12, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Ears
+  ctx.beginPath(); ctx.arc(-9, -38, 6, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc( 9, -38, 6, 0, Math.PI * 2); ctx.fill();
+
+  // Inner ears
+  ctx.fillStyle = '#c4856b';
+  ctx.beginPath(); ctx.arc(-9, -38, 3, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc( 9, -38, 3, 0, Math.PI * 2); ctx.fill();
+
+  // Snout
+  ctx.fillStyle = C.bearSnout;
+  ctx.beginPath();
+  ctx.ellipse(0, -23, 6, 5, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Nose
+  ctx.fillStyle = '#2a1a1a';
+  ctx.beginPath();
+  ctx.ellipse(0, -27, 3, 2, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Eyes
+  ctx.fillStyle = '#1a1a2e';
+  ctx.beginPath(); ctx.arc(-4, -31, 2.5, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc( 4, -31, 2.5, 0, Math.PI * 2); ctx.fill();
+
+  // Eye gleams
+  ctx.fillStyle = C.white;
+  ctx.beginPath(); ctx.arc(-3, -32, 1, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc( 5, -32, 1, 0, Math.PI * 2); ctx.fill();
+
+  ctx.restore();
+}
+
+// ─── SECTION 2 LOOP ──────────────────────────────────────────────────────────
+function loop() {
+  updateTerrain();
+  updatePlayer();
+  updateBear();
+
+  drawBackground();
+  drawTerrain();
+  drawBear(bear);
+  drawPlayer(player);
+  drawTicker();
+
+  ctx.fillStyle = C.teal;
+  ctx.font = 'bold 13px Courier New';
+  ctx.fillText('\u2190 \u2192 move  |  \u2191 jump', 10, 20);
+
+  requestAnimationFrame(loop);
+}
+
+initTerrain();
+tickerOffset = 0;
+player = createPlayer();
+bear   = createBear();
+requestAnimationFrame(loop);
+
+</script>
+</body>
+</html>
